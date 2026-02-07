@@ -14,6 +14,11 @@ import { focusedWaveWindow, getAllWaveWindows } from "./emain-window";
 import { ElectronWshClient } from "./emain-wsh";
 
 export let updater: Updater;
+const AUTO_UPDATE_DISABLED = true;
+
+export function isAutoUpdateDisabled(): boolean {
+    return AUTO_UPDATE_DISABLED;
+}
 
 function getUpdateChannel(settings: SettingsType): string {
     const updaterConfigPath = path.join(process.resourcesPath!, "app-update.yml");
@@ -208,12 +213,15 @@ export class Updater {
 }
 
 export function getResolvedUpdateChannel(): string {
+    if (AUTO_UPDATE_DISABLED) {
+        return "disabled";
+    }
     return isDev() ? "dev" : (autoUpdater.channel ?? "latest");
 }
 
 ipcMain.on("install-app-update", () => fireAndForget(updater?.promptToInstallUpdate.bind(updater)));
 ipcMain.on("get-app-update-status", (event) => {
-    event.returnValue = updater?.status;
+    event.returnValue = updater?.status ?? "up-to-date";
 });
 ipcMain.on("get-updater-channel", (event) => {
     event.returnValue = getResolvedUpdateChannel();
@@ -225,6 +233,10 @@ let autoUpdateLock = false;
  * Configures the auto-updater based on the user's preference
  */
 export async function configureAutoUpdater() {
+    if (AUTO_UPDATE_DISABLED) {
+        console.log("auto-updater disabled for this build");
+        return;
+    }
     if (isDev()) {
         console.log("skipping auto-updater in dev mode");
         return;
