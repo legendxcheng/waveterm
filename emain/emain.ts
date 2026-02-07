@@ -116,6 +116,157 @@ function handleWSEvent(evtMsg: WSEventType) {
     });
 }
 
+type SwitchWorkspaceRequest = {
+    name: string;
+    exitOnFailure: boolean;
+};
+
+type SwitchWorkspaceArgParseResult = {
+    hasFlag: boolean;
+    name?: string;
+    error?: string;
+};
+
+const pendingSwitchWorkspaceRequests: SwitchWorkspaceRequest[] = [];
+let switchWorkspaceRequestsReady = false;
+let switchWorkspaceRequestRunning = false;
+
+function parseSwitchWorkspaceArg(argv: string[]): SwitchWorkspaceArgParseResult {
+    let name: string = null;
+    let hasFlag = false;
+    let error: string = null;
+    const setName = (value: string) => {
+        if (name != null) {
+            error = "multiple --switch-workspace values provided";
+            return;
+        }
+        name = value;
+    };
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === "--switch-workspace" || arg === "-s") {
+            hasFlag = true;
+            const next = argv[i + 1];
+            if (next == null) {
+                error = "missing value for --switch-workspace";
+                break;
+            }
+            setName(next);
+            i++;
+            continue;
+        }
+        if (arg.startsWith("--switch-workspace=")) {
+            hasFlag = true;
+            const value = arg.slice("--switch-workspace=".length);
+            if (value.trim() === "") {
+                error = "missing value for --switch-workspace";
+                break;
+            }
+            setName(value);
+        }
+    }
+    if (!hasFlag) {
+        return { hasFlag: false };
+    }
+    if (error != null) {
+        return { hasFlag, error };
+    }
+    const trimmed = name?.trim() ?? "";
+    if (trimmed === "") {
+        return { hasFlag, error: "missing value for --switch-workspace" };
+    }
+    return { hasFlag, name: trimmed };
+}
+
+function enqueueSwitchWorkspaceRequest(req: SwitchWorkspaceRequest) {
+    if (!req?.name) {
+        return;
+    }
+    pendingSwitchWorkspaceRequests.push(req);
+    drainSwitchWorkspaceRequests();
+}
+
+async function drainSwitchWorkspaceRequests() {
+    if (!switchWorkspaceRequestsReady || switchWorkspaceRequestRunning) {
+        return;
+    }
+    switchWorkspaceRequestRunning = true;
+    try {
+        while (pendingSwitchWorkspaceRequests.length > 0) {
+            const req = pendingSwitchWorkspaceRequests.shift();
+            const err = await handleSwitchWorkspaceRequest(req);
+            if (err != null && req.exitOnFailure) {
+                process.exitCode = 1;
+                setUserConfirmedQuit(true);
+                electronApp.quit();
+                return;
+            }
+        }
+    } finally {
+        switchWorkspaceRequestRunning = false;
+    }
+}
+
+async function resolveWorkspaceIdByName(workspaceName: string): Promise<{ workspaceId: string; workspaceWindowId: string }> {
+    const normalizedName = workspaceName.trim().toLowerCase();
+    const workspaceList = await RpcApi.WorkspaceListCommand(ElectronWshClient);
+    const matches = (workspaceList ?? []).filter((entry) => {
+        const name = entry?.workspacedata?.name ?? "";
+        return name.toLowerCase() === normalizedName;
+    });
+    if (matches.length > 1) {
+        throw new Error(`multiple workspaces match name "${workspaceName}"`);
+    }
+    if (matches.length === 1) {
+        const match = matches[0];
+        return {
+            workspaceId: match.workspacedata.oid,
+            workspaceWindowId: match.windowid ?? "",
+        };
+    }
+    const workspaceId = await services.WorkspaceService.CreateWorkspace(workspaceName, "", "", true);
+    if (!workspaceId) {
+        throw new Error("failed to create workspace");
+    }
+    return { workspaceId, workspaceWindowId: "" };
+}
+
+async function handleSwitchWorkspaceRequest(req: SwitchWorkspaceRequest): Promise<Error | null> {
+    try {
+        const name = req.name.trim();
+        if (name === "") {
+            return new Error("workspace name is required");
+        }
+        const { workspaceId, workspaceWindowId } = await resolveWorkspaceIdByName(name);
+        const existingWindow =
+            (workspaceWindowId ? getWaveWindowById(workspaceWindowId) : null) ?? getWaveWindowByWorkspaceId(workspaceId);
+        if (existingWindow) {
+            existingWindow.show();
+            existingWindow.focus();
+            return null;
+        }
+        let targetWindow: WaveBrowserWindow = focusedWaveWindow ?? getAllWaveWindows()[0];
+        if (!targetWindow) {
+            const fullConfig = await RpcApi.GetFullConfigCommand(ElectronWshClient);
+            targetWindow = await createBrowserWindow(null, fullConfig, {
+                unamePlatform,
+                isPrimaryStartupWindow: false,
+                foregroundWindow: true,
+            });
+            targetWindow.show();
+        }
+        await targetWindow.switchWorkspace(workspaceId, { force: true });
+        if (!workspaceWindowId || workspaceWindowId === targetWindow.waveWindowId) {
+            targetWindow.show();
+            targetWindow.focus();
+        }
+        return null;
+    } catch (e) {
+        console.log("switch-workspace error", e);
+        return e instanceof Error ? e : new Error(String(e));
+    }
+}
+
 // we try to set the primary display as index [0]
 function getActivityDisplays(): ActivityDisplayType[] {
     const displays = electron.screen.getAllDisplays();
@@ -362,6 +513,14 @@ async function appMain() {
         electronApp.disableHardwareAcceleration();
     }
     const startTs = Date.now();
+    const switchArg = parseSwitchWorkspaceArg(process.argv);
+    if (switchArg.hasFlag && switchArg.error) {
+        console.log(`invalid --switch-workspace argument: ${switchArg.error}`);
+        process.exitCode = 1;
+        setUserConfirmedQuit(true);
+        electronApp.quit();
+        return;
+    }
     const instanceLock = electronApp.requestSingleInstanceLock();
     if (!instanceLock) {
         console.log("waveterm-app could not get single-instance-lock, shutting down");
@@ -369,6 +528,16 @@ async function appMain() {
         electronApp.quit();
         return;
     }
+    electronApp.on("second-instance", (_event, argv) => {
+        const parsed = parseSwitchWorkspaceArg(argv);
+        if (parsed.hasFlag && parsed.error) {
+            console.log(`invalid --switch-workspace argument: ${parsed.error}`);
+            return;
+        }
+        if (parsed.name) {
+            enqueueSwitchWorkspaceRequest({ name: parsed.name, exitOnFailure: false });
+        }
+    });
     try {
         await runWaveSrv(handleWSEvent);
     } catch (e) {
@@ -395,6 +564,11 @@ async function appMain() {
     }
     ensureHotSpareTab(fullConfig);
     await relaunchBrowserWindows();
+    if (switchArg.name) {
+        enqueueSwitchWorkspaceRequest({ name: switchArg.name, exitOnFailure: true });
+    }
+    switchWorkspaceRequestsReady = true;
+    drainSwitchWorkspaceRequests();
     setTimeout(runActiveTimer, 5000); // start active timer, wait 5s just to be safe
     setTimeout(sendDisplaysTDataEvent, 5000);
 

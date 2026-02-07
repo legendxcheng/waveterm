@@ -130,6 +130,10 @@ type WindowActionQueueEntry =
           workspaceId: string;
       };
 
+type SwitchWorkspaceOptions = {
+    force?: boolean;
+};
+
 function isNonEmptyUnsavedWorkspace(workspace: Workspace): boolean {
     return !workspace.name && !workspace.icon && workspace.tabids?.length > 1;
 }
@@ -353,16 +357,18 @@ export class WaveBrowserWindow extends BaseWindow {
         }
     }
 
-    async switchWorkspace(workspaceId: string) {
+    async switchWorkspace(workspaceId: string, opts?: SwitchWorkspaceOptions) {
         console.log("switchWorkspace", workspaceId, this.waveWindowId);
         if (workspaceId == this.workspaceId) {
             console.log("switchWorkspace already on this workspace", this.waveWindowId);
             return;
         }
 
+        const force = opts?.force ?? false;
         // If the workspace is already owned by a window, then we can just call SwitchWorkspace without first prompting the user, since it'll just focus to the other window.
         const workspaceList = await WorkspaceService.ListWorkspaces();
-        if (!workspaceList?.find((wse) => wse.workspaceid === workspaceId)?.windowid) {
+        const workspaceHasWindow = !!workspaceList?.find((wse) => wse.workspaceid === workspaceId)?.windowid;
+        if (!workspaceHasWindow && !force) {
             const curWorkspace = await WorkspaceService.GetWorkspace(this.workspaceId);
 
             if (curWorkspace && isNonEmptyUnsavedWorkspace(curWorkspace)) {
